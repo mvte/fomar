@@ -233,7 +233,52 @@ void fom_capture_screenshot(const char *path, int w, int h)
     free(rgba);
 }
 
+// Adreno rejects GL_BGRA uploads into RGBA8 storage. The engine uses
+// tightly packed BGRA8 atlas pixels. Keep the source buffer unmodified.
+static void imp_glTexSubImage2D(SeCpu *c)
+{
+    typedef void (*Upload)(uint32_t, int, int, int, int, int, uint32_t, uint32_t, const void *);
+    typedef void (*GetInt)(uint32_t, int *);
+    static Upload upload;
+    static GetInt get;
+    if (!upload) upload = (Upload)SDL_GL_GetProcAddress("glTexSubImage2D");
+    if (!get) get = (GetInt)SDL_GL_GetProcAddress("glGetIntegerv");
+    int w = AI(4), h = AI(5);
+    uint32_t fmt = AU(6), type = AU(7);
+    const void *data = AP(8);
+    unsigned char *rgba = NULL;
+    if (ol_gles_mode && fmt == 0x80e1 && type == 0x1401 && data && w > 0 && h > 0) {
+        int pbo = 0, row = 0, skipRows = 0, skipPixels = 0, alignment = 4;
+        get(0x88ef, &pbo); // GL_PIXEL_UNPACK_BUFFER_BINDING
+        get(0x0cf2, &row);
+        get(0x0cf3, &skipRows);
+        get(0x0cf4, &skipPixels);
+        get(0x0cf5, &alignment);
+        if (!pbo && (!row || row == w) && !skipRows && !skipPixels &&
+                (alignment <= 4 || !(w & 1))) {
+            size_t size = (size_t)w * h * 4;
+            rgba = malloc(size);
+            if (rgba) {
+                const unsigned char *src = data;
+                for (size_t i = 0; i < size; i += 4) {
+                    rgba[i] = src[i + 2];
+                    rgba[i + 1] = src[i + 1];
+                    rgba[i + 2] = src[i];
+                    rgba[i + 3] = src[i + 3];
+                }
+                fmt = 0x1908; // GL_RGBA
+                data = rgba;
+            }
+        }
+    }
+    upload(AU(0), AI(1), AI(2), AI(3), w, h, fmt, type, data);
+    free(rgba);
+    if (ol_glcheck) gl_check("glTexSubImage2D");
+    RETV();
+}
+
 static const ol_export_t g_gl_manual[] = {
+    {"glTexSubImage2D", imp_glTexSubImage2D},
     {"glGetString", imp_glGetString},
     {"glGetStringi", imp_glGetStringi},
     {"glShaderSource", imp_glShaderSource},

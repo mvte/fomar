@@ -39,6 +39,22 @@ import java.io.InputStream;
  *   and smoothly restores it on touchscreen tap.
  */
 public class MistriaActivity extends SDLActivity {
+    @Override protected org.libsdl.app.SDLSurface createSDLSurface(android.content.Context context) {
+        return new org.libsdl.app.SDLSurface(context) {
+            @Override public boolean onTouch(View view, MotionEvent event) {
+                // SDL normalizes against the fixed buffer size, while Android
+                // delivers finger coordinates in physical view pixels.
+                float w = mWidth, h = mHeight;
+                if (getWidth() > 0 && getHeight() > 0) {
+                    mWidth = getWidth();
+                    mHeight = getHeight();
+                }
+                try { return super.onTouch(view, event); }
+                finally { mWidth = w; mHeight = h; }
+            }
+        };
+    }
+
     // SDL3 USB HID scancodes matching Fields of Mistria default bindings
     private static final int SC_A = 4;
     private static final int SC_C = 6;       // Cast pinned spell
