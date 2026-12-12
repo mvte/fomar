@@ -3,7 +3,7 @@
  *   1. Guest-aware dlopen / dlsym / dlclose routing libasound.so.2 (ALSA) for libfmod.so.14
  *      and rejecting libpulse.so.0 so FMOD 2.03 uses the simple synchronous ALSA backend.
  *   2. ALSA (snd_pcm_*) shim -> SDL3 AudioStream (Android AAudio with adaptive buffer &
- *      soft limiter; paced silent sink on headless host) with 10s output-rate telemetry.
+ *      soft limiter; paced silent sink on headless host) with 10s queue telemetry.
  *   3. Offline Steamworks Flat C API (SteamAPI_InitFlat, ManualDispatch, ISteamApps,
  *      ISteamUserStats, ISteamUtils, ISteamScreenshots, ISteamNetworkingSockets).
  */
@@ -55,13 +55,14 @@ typedef struct {
     int audio_ok;
     int bps;
     uint64_t stat_t0_ns;
-    uint64_t stat_frames;
+    uint64_t stat_frames, stat_enqueued, stat_dropped;
+    int stat_initial_queue, stalled;
     int      q_min, q_max;
 } alsa_pcm_t;
 
 static pthread_mutex_t g_audio_mu = PTHREAD_MUTEX_INITIALIZER;
 static alsa_pcm_t     *g_active_pcm = NULL;
-static volatile int    g_audio_paused = 0;
+static _Atomic int     g_audio_paused = 0;
 
 static uint64_t audio_now_ns(void)
 {
@@ -246,6 +247,15 @@ static void imp_snd_pcm_hw_params_set_buffer_size_near(SeCpu *c)
     RET(0);
 }
 
+static void reset_audio_stats(alsa_pcm_t *p, int queued)
+{
+    p->stat_t0_ns = audio_now_ns();
+    p->stat_frames = p->stat_enqueued = p->stat_dropped = 0;
+    p->stat_initial_queue = queued;
+    p->q_min = INT32_MAX;
+    p->q_max = 0;
+}
+
 static void imp_snd_pcm_hw_params(SeCpu *c)
 {
     alsa_pcm_t *p = (alsa_pcm_t *)AP(0);
@@ -266,6 +276,8 @@ static void imp_snd_pcm_hw_params(SeCpu *c)
 
     pthread_mutex_lock(&g_audio_mu);
     if (p->stream) { SDL_DestroyAudioStream(p->stream); p->stream = NULL; }
+    p->audio_ok = p->stalled = 0;
+    reset_audio_stats(p, 0);
     if (SDL_WasInit(SDL_INIT_AUDIO)) {
         p->stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, NULL, NULL);
         if (p->stream) {
@@ -313,6 +325,8 @@ static void imp_snd_pcm_drop(SeCpu *c)
     if (p) {
         p->state = ALSA_STATE_SETUP;
         if (p->stream) SDL_ClearAudioStream(p->stream);
+        p->stalled = 0;
+        reset_audio_stats(p, 0);
     }
     RET(0);
 }
@@ -354,14 +368,24 @@ static void imp_snd_pcm_writei(SeCpu *c)
     if (p->stream && p->audio_ok && !g_audio_paused) {
         /* Back-pressure so FMOD mixer thread paces cleanly to real playback rate */
         int target_frames = (int)(p->hw.buffer_frames > 4096 ? p->hw.buffer_frames : 4096);
-        int max_bytes = target_frames * frame_bytes;
-        int wait_loops = 0;
-        while (SDL_GetAudioStreamQueued(p->stream) > max_bytes && wait_loops < 40) {
-            struct timespec ts = { 0, 2000000L }; /* 2 ms */
+        // Allow the normal buffer plus one mixer block. If playback stops,
+        // acknowledge but discard late writes instead of accumulating stale audio.
+        // After the initial grace period, pace retries at the mixer's block rate.
+        uint64_t budget = p->stalled ? frames * 1000000000ULL / p->hw.rate : 80000000ULL;
+        uint64_t deadline = audio_now_ns() + budget;
+        int queued = 0;
+        while (!g_audio_paused &&
+               ((queued = SDL_GetAudioStreamQueued(p->stream)) < 0 || queued / frame_bytes > target_frames)) {
+            uint64_t now = audio_now_ns();
+            if (now >= deadline) break;
+            uint64_t left = deadline - now;
+            struct timespec ts = { 0, (long)(left < 2000000 ? left : 2000000) };
             nanosleep(&ts, NULL);
-            wait_loops++;
         }
-        if (p->hw.format == ALSA_FMT_FLOAT_LE) {
+        p->stalled = queued < 0 || queued / frame_bytes > target_frames;
+        unsigned long accepted = 0;
+        int writable = !p->stalled && !g_audio_paused;
+        if (writable && p->hw.format == ALSA_FMT_FLOAT_LE) {
             /* Soft limiter to prevent mobile speaker clipping */
             float tmp[2048];
             const float *src = (const float *)buf;
@@ -375,12 +399,16 @@ static void imp_snd_pcm_writei(SeCpu *c)
                     if (v > 0.95f || v < -0.95f) v = tanhf(v);
                     tmp[i] = v;
                 }
-                SDL_PutAudioStreamData(p->stream, tmp, (int)(chunk * sizeof(float)));
+                if (!SDL_PutAudioStreamData(p->stream, tmp, (int)(chunk * sizeof(float)))) break;
                 done += chunk;
             }
-        } else {
-            SDL_PutAudioStreamData(p->stream, buf, (int)total_bytes);
+            accepted = done / p->hw.channels;
+        } else if (writable &&
+                   SDL_PutAudioStreamData(p->stream, buf, (int)total_bytes)) {
+            accepted = frames;
         }
+        p->stat_enqueued += accepted;
+        p->stat_dropped += frames - accepted;
         int qf = SDL_GetAudioStreamQueued(p->stream) / frame_bytes;
         if (qf < p->q_min) p->q_min = qf;
         if (qf > p->q_max) p->q_max = qf;
@@ -398,12 +426,13 @@ static void imp_snd_pcm_writei(SeCpu *c)
     if (now - p->stat_t0_ns >= 10000000000ULL) {
         double dt = (double)(now - p->stat_t0_ns) / 1e9;
         double khz = dt > 0.1 ? ((double)p->stat_frames / dt) / 1000.0 : 0.0;
-        ol_log("[audio] rate=%.1f kHz q_frames=%d..%d (target=%u Hz)",
-               khz, p->q_min == 0x7fffffff ? 0 : p->q_min, p->q_max, p->hw.rate);
-        p->stat_t0_ns = now;
-        p->stat_frames = 0;
-        p->q_min = 0x7fffffff;
-        p->q_max = 0;
+        int queued = p->stream ? SDL_GetAudioStreamQueued(p->stream) / frame_bytes : 0;
+        // Input frames pulled from SDL, not a hardware playback counter.
+        int64_t pulled = (int64_t)p->stat_enqueued + p->stat_initial_queue - queued;
+        ol_log("[audio] submitted=%.1f kHz sdl_pull=%.1f kHz dropped=%llu q_frames=%d..%d (target=%u Hz)",
+               khz, (double)pulled / dt / 1000.0, (unsigned long long)p->stat_dropped,
+               p->q_min == INT32_MAX ? 0 : p->q_min, p->q_max, p->hw.rate);
+        reset_audio_stats(p, queued);
     }
 
     RET((int64_t)frames);
