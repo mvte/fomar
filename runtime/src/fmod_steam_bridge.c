@@ -56,6 +56,7 @@ typedef struct {
     int bps;
     uint64_t stat_t0_ns;
     uint64_t stat_frames, stat_enqueued, stat_dropped;
+    uint64_t retry_after_ns;
     int stat_initial_queue, stalled;
     int      q_min, q_max;
 } alsa_pcm_t;
@@ -73,8 +74,8 @@ static uint64_t audio_now_ns(void)
 
 void fom_audio_set_paused(int paused)
 {
-    g_audio_paused = paused ? 1 : 0;
     pthread_mutex_lock(&g_audio_mu);
+    g_audio_paused = paused ? 1 : 0;
     if (g_active_pcm && g_active_pcm->stream) {
         if (paused) SDL_PauseAudioStreamDevice(g_active_pcm->stream);
         else SDL_ResumeAudioStreamDevice(g_active_pcm->stream);
@@ -256,17 +257,8 @@ static void reset_audio_stats(alsa_pcm_t *p, int queued)
     p->q_max = 0;
 }
 
-static void imp_snd_pcm_hw_params(SeCpu *c)
+static void open_playback_locked(alsa_pcm_t *p)
 {
-    alsa_pcm_t *p = (alsa_pcm_t *)AP(0);
-    alsa_hw_t *hw = (alsa_hw_t *)AP(1);
-    if (!p || !hw) RET(-EINVAL);
-    p->hw = *hw;
-    if (p->hw.rate == 0) p->hw.rate = 48000;
-    if (p->hw.channels == 0) p->hw.channels = 2;
-    p->bps = (p->hw.format == ALSA_FMT_S16_LE) ? 2 : 4;
-    p->state = ALSA_STATE_PREPARED;
-
     SDL_AudioSpec spec;
     spec.freq = (int)p->hw.rate;
     spec.channels = (int)p->hw.channels;
@@ -274,7 +266,6 @@ static void imp_snd_pcm_hw_params(SeCpu *c)
     else if (p->hw.format == ALSA_FMT_S32_LE) spec.format = SDL_AUDIO_S32;
     else spec.format = SDL_AUDIO_S16;
 
-    pthread_mutex_lock(&g_audio_mu);
     if (p->stream) { SDL_DestroyAudioStream(p->stream); p->stream = NULL; }
     p->audio_ok = p->stalled = 0;
     reset_audio_stats(p, 0);
@@ -297,6 +288,43 @@ static void imp_snd_pcm_hw_params(SeCpu *c)
             ol_log("[audio] SDL3 audio unavailable (%s) -> paced silent sink", SDL_GetError());
         }
     }
+    p->retry_after_ns = p->stream ? 0 : audio_now_ns() + 10000000000ULL;
+}
+
+// Only the mixer replaces the stream. Lifecycle pauses always take precedence.
+static void recover_playback(alsa_pcm_t *p)
+{
+    pthread_mutex_lock(&g_audio_mu);
+    if (g_active_pcm == p && !g_audio_paused) {
+        uint64_t now = audio_now_ns();
+        if (p->stream && SDL_GetAudioStreamDevice(p->stream) &&
+            SDL_AudioStreamDevicePaused(p->stream) && SDL_ResumeAudioStreamDevice(p->stream)) {
+            ol_log("[audio] resumed unexpectedly paused SDL device");
+        } else if (now >= p->retry_after_ns &&
+                   (!p->stream || p->stat_dropped >= p->hw.rate)) {
+            // At least one second of lost audio in the sampling window.
+            ol_log("[audio] reopening SDL output after %llu dropped frames",
+                   (unsigned long long)p->stat_dropped);
+            open_playback_locked(p);
+            p->retry_after_ns = audio_now_ns() + 10000000000ULL;
+        }
+    }
+    pthread_mutex_unlock(&g_audio_mu);
+}
+
+static void imp_snd_pcm_hw_params(SeCpu *c)
+{
+    alsa_pcm_t *p = (alsa_pcm_t *)AP(0);
+    alsa_hw_t *hw = (alsa_hw_t *)AP(1);
+    if (!p || !hw) RET(-EINVAL);
+    p->hw = *hw;
+    if (p->hw.rate == 0) p->hw.rate = 48000;
+    if (p->hw.channels == 0) p->hw.channels = 2;
+    p->bps = (p->hw.format == ALSA_FMT_S16_LE) ? 2 : 4;
+    p->state = ALSA_STATE_PREPARED;
+
+    pthread_mutex_lock(&g_audio_mu);
+    open_playback_locked(p);
     g_active_pcm = p;
     pthread_mutex_unlock(&g_audio_mu);
     RET(0);
@@ -324,9 +352,11 @@ static void imp_snd_pcm_drop(SeCpu *c)
     alsa_pcm_t *p = (alsa_pcm_t *)AP(0);
     if (p) {
         p->state = ALSA_STATE_SETUP;
+        pthread_mutex_lock(&g_audio_mu);
         if (p->stream) SDL_ClearAudioStream(p->stream);
         p->stalled = 0;
         reset_audio_stats(p, 0);
+        pthread_mutex_unlock(&g_audio_mu);
     }
     RET(0);
 }
@@ -343,14 +373,17 @@ static void imp_snd_pcm_avail_update(SeCpu *c)
     if (!p) RET(-EINVAL);
     int frame_bytes = (int)p->hw.channels * p->bps;
     if (frame_bytes <= 0) frame_bytes = 4;
+    pthread_mutex_lock(&g_audio_mu);
     long target = (long)(p->hw.buffer_frames > 4096 ? p->hw.buffer_frames : 4096);
     if (p->stream && p->audio_ok) {
         int queued_bytes = SDL_GetAudioStreamQueued(p->stream);
         int queued_frames = queued_bytes / frame_bytes;
         long avail = target - queued_frames;
         if (avail < 0) avail = 0;
+        pthread_mutex_unlock(&g_audio_mu);
         RET((int64_t)avail);
     }
+    pthread_mutex_unlock(&g_audio_mu);
     RET((int64_t)p->hw.period_frames);
 }
 
@@ -422,6 +455,7 @@ static void imp_snd_pcm_writei(SeCpu *c)
     }
 
     p->stat_frames += frames;
+    if (!g_audio_paused && (p->stalled || !p->stream)) recover_playback(p);
     uint64_t now = audio_now_ns();
     if (now - p->stat_t0_ns >= 10000000000ULL) {
         double dt = (double)(now - p->stat_t0_ns) / 1e9;

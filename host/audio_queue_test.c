@@ -13,9 +13,30 @@ void ol_log(const char *fmt, ...)
     puts("");
 }
 
+static SDL_AtomicInt audible_blocks;
+
+static void SDLCALL postmix(void *data, const SDL_AudioSpec *spec, float *buf, int bytes)
+{
+    (void)data;
+    (void)spec;
+    for (int i = 0; i < bytes / (int)sizeof(float); i++) {
+        if (fabsf(buf[i]) > 0.01f) {
+            SDL_AtomicIncRef(&audible_blocks);
+            break;
+        }
+    }
+}
+
+static void watch_mix(alsa_pcm_t *p)
+{
+    SDL_SetAtomicInt(&audible_blocks, 0);
+    assert(SDL_SetAudioPostmixCallback(SDL_GetAudioStreamDevice(p->stream), postmix, NULL));
+}
+
 static int submit(alsa_pcm_t *p)
 {
     static int16_t block[1024 * 2];
+    for (int i = 0; i < 2048; i++) block[i] = (i & 32) ? 4096 : -4096;
     SeCpu cpu = {0};
     cpu.r[R_RDI] = (uintptr_t)p;
     cpu.r[R_RSI] = (uintptr_t)block;
@@ -69,16 +90,46 @@ int main(void)
     printf("dummy: SDL pull %.1f kHz, dropped=%llu, peak=%d frames\n",
            rate, (unsigned long long)p.stat_dropped, p.q_max);
     assert(rate > 40 && rate < 56 && !p.stat_dropped);
+    g_active_pcm = &p;
+    fom_audio_set_paused(1);
+    assert(SDL_AudioStreamDevicePaused(p.stream));
+    watch_mix(&p);
+    for (int i = 0; i < 10; i++) submit(&p);
+    assert(SDL_AudioStreamDevicePaused(p.stream) && !SDL_GetAtomicInt(&audible_blocks));
+    fom_audio_set_paused(0);
+    for (int i = 0; i < 15; i++) submit(&p);
+    assert(SDL_GetAtomicInt(&audible_blocks) > 0);
+    puts("lifecycle pause respected, nonzero postmix after resume");
+
+    // No lifecycle pause: the mixer must recover without a manual resume.
     assert(SDL_PauseAudioStreamDevice(p.stream));
-    for (int i = 0; i < 12; i++) assert(submit(&p) <= 5120);
-    assert(p.stalled && p.stat_dropped);
-    assert(SDL_ResumeAudioStreamDevice(p.stream));
-    SDL_Delay(120);
-    assert(submit(&p) <= 5120 && !p.stalled);
-    puts("dummy pause/resume passed");
-    assert(SDL_ClearAudioStream(p.stream));
+    watch_mix(&p);
+    for (int i = 0; i < 20; i++) assert(submit(&p) <= 5120);
+    printf("unexpected pause: paused=%d nonzero postmix blocks=%d\n",
+           SDL_AudioStreamDevicePaused(p.stream), SDL_GetAtomicInt(&audible_blocks));
+    assert(!SDL_AudioStreamDevicePaused(p.stream) && SDL_GetAtomicInt(&audible_blocks) > 0);
+    SDL_DestroyAudioStream(p.stream);
+
+    // Simulate a disconnected sink with a real SDL stream and no reader.
+    p.stream = SDL_CreateAudioStream(&spec, &spec);
+    assert(p.stream);
+    for (int i = 0; i < 160 && !SDL_GetAudioStreamDevice(p.stream); i++)
+        assert(submit(&p) <= 5120);
+    assert(SDL_GetAudioStreamDevice(p.stream));
+    watch_mix(&p);
     reset_audio_stats(&p, 0);
-    for (int i = 0; i < 500; i++) assert(submit(&p) <= 5120);
+    start = audio_now_ns();
+    int remaining = 0;
+    for (int i = 0; i < 550; i++) {
+        remaining = submit(&p);
+        assert(remaining >= 0 && remaining <= 5120 && !p.stat_dropped);
+    }
+    rate = (550 * 1024 - remaining) * 1e6 / (audio_now_ns() - start);
+    printf("recovered SDL pull %.1f kHz over 550 writes\n", rate);
+    assert(rate > 40 && rate < 56);
+    printf("recovered nonzero postmix blocks=%d\n", SDL_GetAtomicInt(&audible_blocks));
+    assert(SDL_GetAtomicInt(&audible_blocks) > 100);
+    g_active_pcm = NULL;
     SDL_DestroyAudioStream(p.stream);
     SDL_Quit();
     return 0;
