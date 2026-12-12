@@ -188,6 +188,19 @@ public class MistriaActivity extends SDLActivity {
         }
     }
 
+    // SDL may suspend the guest before it can poll a background event.
+    private static native void nativeSetAudioPaused(boolean paused);
+
+    @Override protected void onPause() {
+        if (!mBrokenLibraries) nativeSetAudioPaused(true);
+        super.onPause();
+    }
+
+    @Override protected void onResume() {
+        super.onResume();
+        if (!mBrokenLibraries) nativeSetAudioPaused(false);
+    }
+
     @Override protected void onDestroy() {
         super.onDestroy();
         if (isFinishing()) {

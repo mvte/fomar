@@ -36,6 +36,14 @@ static void mkdir_p(const char *path)
     mkdir(tmp, 0775);
 }
 
+JNIEXPORT void JNICALL
+Java_ch_plum_fieldsofmistria_MistriaActivity_nativeSetAudioPaused(
+    JNIEnv *env, jclass cls, jboolean paused)
+{
+    (void)env; (void)cls;
+    fom_audio_set_paused(paused ? 1 : 0);
+}
+
 /* ---- JNI input bridge called from MistriaActivity touch overlay ---- */
 JNIEXPORT void JNICALL
 Java_ch_plum_fieldsofmistria_MistriaActivity_nativeInjectKey(

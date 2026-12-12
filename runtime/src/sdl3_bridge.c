@@ -458,6 +458,8 @@ static void imp_SDL_PollEvent(SeCpu *c)
     SDL_Event *dst = ev ? ev : &tmp;
     for (;;) {
         if (!SDL_PollEvent(dst)) RET(0);
+#ifndef __ANDROID__
+        // On Android the Activity controls audio even while guest polling stops.
         if (dst->type == SDL_EVENT_WILL_ENTER_BACKGROUND) {
             ol_log("[lifecycle] WILL_ENTER_BACKGROUND -> pause audio");
             fom_audio_set_paused(1);
@@ -465,7 +467,7 @@ static void imp_SDL_PollEvent(SeCpu *c)
             ol_log("[lifecycle] DID_ENTER_FOREGROUND -> resume audio");
             fom_audio_set_paused(0);
         }
-#ifdef __ANDROID__
+#else
         /* Map Android Hardware Back (AC_BACK) to Escape for in-game pause/back menu */
         if ((dst->type == SDL_EVENT_KEY_DOWN || dst->type == SDL_EVENT_KEY_UP) &&
             dst->key.scancode == SDL_SCANCODE_AC_BACK) {
