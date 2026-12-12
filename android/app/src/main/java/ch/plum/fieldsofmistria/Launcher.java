@@ -485,7 +485,7 @@ public class Launcher extends Activity {
 
         appendLogTail(sb, new File(userDir(this), "runtime.log"), "runtime.log",
                 fullForExport ? (4L << 20) : (256L << 10));
-        appendLogTail(sb, new File(savesRoot(this), "log.txt"), "FieldsOfMistria/log.txt",
+        appendLogTail(sb, latestGameLog(userDir(this), savesRoot(this)), "FieldsOfMistria/log.txt",
                 fullForExport ? (1L << 20) : (64L << 10));
 
         try {
@@ -500,6 +500,17 @@ public class Launcher extends Activity {
             }
         } catch (Throwable ignored) {}
         return sb.toString();
+    }
+
+    // The guest libc can resolve HOME to userDir even when Android/media is available.
+    private static File latestGameLog(File user, File saves) {
+        File guest = new File(user, "FieldsOfMistria/log.txt");
+        File media = new File(saves, "log.txt");
+        if (guest.isFile() && guest.length() > 0 &&
+                (!media.isFile() || media.length() == 0 || guest.lastModified() >= media.lastModified())) {
+            return guest;
+        }
+        return media;
     }
 
     private static void appendLogTail(StringBuilder sb, File f, String label, long maxBytes) {
