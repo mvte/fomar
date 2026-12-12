@@ -441,8 +441,29 @@ static int translate_open_flags(int x86_flags)
     return f;
 }
 
+// The Linux loader probes both Maybe.toml and maybe.toml and rejects
+// multiple matches. Android emulated storage aliases the two names.
+// The importer always installs the canonical mixed-case file.
+static int config_alias(const char *path)
+{
+#ifdef __ANDROID__
+    if (path) {
+        const char *base = strrchr(path, '/');
+        if (!strcmp(base ? base + 1 : path, "maybe.toml")) {
+            errno = ENOENT;
+            return 1;
+        }
+    }
+#else
+    (void)path;
+#endif
+    return 0;
+}
+
 static void imp_stat64(SeCpu *c)
 {
+    if (config_alias(AS(0))) RET((int64_t)-1);
+
     struct stat st;
     int r = stat(AS(0), &st);
     if (r == 0 && AP(1)) copy_stat_to_glibc((glibc_stat64_t *)AP(1), &st);
@@ -450,6 +471,8 @@ static void imp_stat64(SeCpu *c)
 }
 static void imp_lstat64(SeCpu *c)
 {
+    if (config_alias(AS(0))) RET((int64_t)-1);
+
     struct stat st;
     int r = lstat(AS(0), &st);
     if (r == 0 && AP(1)) copy_stat_to_glibc((glibc_stat64_t *)AP(1), &st);
@@ -464,6 +487,8 @@ static void imp_fstat64(SeCpu *c)
 }
 static void imp_fstatat64(SeCpu *c)
 {
+    if (config_alias(AS(1))) RET((int64_t)-1);
+
     struct stat st;
     int r = fstatat(AI(0), AS(1), &st, AI(3));
     if (r == 0 && AP(2)) copy_stat_to_glibc((glibc_stat64_t *)AP(2), &st);
@@ -471,10 +496,14 @@ static void imp_fstatat64(SeCpu *c)
 }
 static void imp_statx(SeCpu *c)
 {
+    if (config_alias(AS(1))) RET((int64_t)-1);
+
     RET((int64_t)do_statx_compat(AI(0), AS(1), AI(2), AU(3), (glibc_statx_t *)AP(4)));
 }
 static void imp_xstat(SeCpu *c)
 {
+    if (config_alias(AS(1))) RET((int64_t)-1);
+
     struct stat st;
     int r = stat(AS(1), &st);
     if (r == 0 && AP(2)) copy_stat_to_glibc((glibc_stat64_t *)AP(2), &st);
@@ -506,22 +535,32 @@ static void imp_puts(SeCpu *c)    { RET((int64_t)puts(AS(0))); }
 
 static void imp_open(SeCpu *c)
 {
+    if (config_alias(AS(0))) RET((int64_t)-1);
+
     int fl = translate_open_flags(AI(1));
     int r = (fl & O_CREAT) ? open(AS(0), fl, (mode_t)AU(2)) : open(AS(0), fl);
     RET((int64_t)r);
 }
 static void imp_openat64(SeCpu *c)
 {
+    if (config_alias(AS(1))) RET((int64_t)-1);
+
     int fl = translate_open_flags(AI(2));
     int r = (fl & O_CREAT) ? openat(AI(0), AS(1), fl, (mode_t)AU(3)) : openat(AI(0), AS(1), fl);
     RET((int64_t)r);
 }
 static void imp_close(SeCpu *c)   { RET((int64_t)close(AI(0))); }
 static void imp_read(SeCpu *c)    { RET((int64_t)read(AI(0), AP(1), (size_t)A(2))); }
-static void imp_write(SeCpu *c)   { RET((int64_t)write(AI(0), AP(1), (size_t)A(2))); }
+static void imp_write(SeCpu *c)
+{
+    if (AI(0) == 2 && A(2)) ol_log("[guest stderr] %.*s", (int)(A(2) > 2048 ? 2048 : A(2)), AS(1));
+    RET((int64_t)write(AI(0), AP(1), (size_t)A(2)));
+}
 static void imp_writev(SeCpu *c)  { RET((int64_t)writev(AI(0), (const struct iovec *)AP(1), AI(2))); }
 static void imp_lseek(SeCpu *c)   { RET((int64_t)lseek(AI(0), (off_t)AL(1), AI(2))); }
-static void imp_access(SeCpu *c)  { RET((int64_t)access(AS(0), AI(1))); }
+static void imp_access(SeCpu *c)  {
+    if (config_alias(AS(0))) RET((int64_t)-1);
+ RET((int64_t)access(AS(0), AI(1))); }
 static void imp_unlink(SeCpu *c)  { RET((int64_t)unlink(AS(0))); }
 static void imp_unlinkat(SeCpu *c){ RET((int64_t)unlinkat(AI(0), AS(1), AI(2))); }
 static void imp_rename(SeCpu *c)  { RET((int64_t)rename(AS(0), AS(1))); }
