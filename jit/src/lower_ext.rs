@@ -865,22 +865,20 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             }
             Mnemonic::Pshufb => {
                 let d_off = Self::xmm_offset(xmm_index(ins.op0_register()).unwrap());
-                let src = self.load_xmm_lanes(ins, 0, types::I8, 1, 16);
-                let ctrl = self.load_xmm_lanes(ins, 1, types::I8, 1, 16);
+                let vmf = crate::lower::mf_xmm();
+                let src = self.b.ins().load(types::I8X16, vmf, self.cpu, d_off);
+                let ctrl = self.load_xmm_v128(ins, 1, types::I8X16);
+                // x86 PSHUFB: if ctrl[i] & 0x80 != 0 -> 0; else src[ctrl[i] & 0x0f].
+                // Cranelift swizzle: idx >= 16 -> 0; so map ctrl with bit7=1 -> >=16, bit7=0 -> ctrl & 15.
                 let zero = self.b.ins().iconst(types::I8, 0);
-                for i in 0..16 {
-                    let c = ctrl[i];
-                    let is_zero = self.b.ins().icmp_imm(IntCC::SignedLessThan, c, 0);
-                    let m15 = self.b.ins().iconst(types::I8, 15);
-                    let idx = self.b.ins().band(c, m15);
-                    let mut picked = src[0];
-                    for k in 1..16 {
-                        let eq = self.b.ins().icmp_imm(IntCC::Equal, idx, k as i64);
-                        picked = self.b.ins().select(eq, src[k], picked);
-                    }
-                    let out = self.b.ins().select(is_zero, zero, picked);
-                    self.b.ins().store(mf, out, self.cpu, d_off + i as i32);
-                }
+                let zv = self.b.ins().splat(types::I8X16, zero);
+                let m15 = self.b.ins().iconst(types::I8, 15);
+                let m15v = self.b.ins().splat(types::I8X16, m15);
+                let hi_neg = self.b.ins().icmp(IntCC::SignedLessThan, ctrl, zv);
+                let low_idx = self.b.ins().band(ctrl, m15v);
+                let eff_idx = self.b.ins().bor(low_idx, hi_neg);
+                let res = self.b.ins().swizzle(src, eff_idx);
+                self.b.ins().store(vmf, res, self.cpu, d_off);
                 return Ok(Some(false));
             }
             Mnemonic::Palignr => {

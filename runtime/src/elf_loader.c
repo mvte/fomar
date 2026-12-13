@@ -402,29 +402,36 @@ const char *ol_hostfn_name(uint64_t va)
 static void dispatch_slot(SeCpu *c, uint32_t idx)
 {
     slot_t *s = &g_slots[idx];
-    if (ol_trace) ol_log("[imp] %s(rdi=%#llx rsi=%#llx rdx=%#llx)",
-                         s->name ? s->name : "?",
-                         (unsigned long long)c->r[R_RDI],
-                         (unsigned long long)c->r[R_RSI],
-                         (unsigned long long)c->r[R_RDX]);
-    int ws = get_wslot();
-    const char *prev_fn = NULL;
-    if (ws >= 0) {
-        uint64_t ret_va = 0;
-        memcpy(&ret_va, (const void *)(uintptr_t)c->r[R_RSP], 8);
-        prev_fn = g_thr_watch[ws].cur_fn;
-        g_thr_watch[ws].cur_fn = s->name;
-        g_thr_watch[ws].last_fn = s->name;
-        g_thr_watch[ws].last_ret = ret_va;
-        g_thr_watch[ws].arg0 = c->r[R_RDI];
-        g_thr_watch[ws].arg1 = c->r[R_RSI];
-        g_thr_watch[ws].calls++;
+    if (__builtin_expect(ol_trace, 0)) {
+        ol_log("[imp] %s(rdi=%#llx rsi=%#llx rdx=%#llx)",
+               s->name ? s->name : "?",
+               (unsigned long long)c->r[R_RDI],
+               (unsigned long long)c->r[R_RSI],
+               (unsigned long long)c->r[R_RDX]);
+        int ws = get_wslot();
+        const char *prev_fn = NULL;
+        if (ws >= 0) {
+            uint64_t ret_va = 0;
+            memcpy(&ret_va, (const void *)(uintptr_t)c->r[R_RSP], 8);
+            prev_fn = g_thr_watch[ws].cur_fn;
+            g_thr_watch[ws].cur_fn = s->name;
+            g_thr_watch[ws].last_fn = s->name;
+            g_thr_watch[ws].last_ret = ret_va;
+            g_thr_watch[ws].arg0 = c->r[R_RDI];
+            g_thr_watch[ws].arg1 = c->r[R_RSI];
+            g_thr_watch[ws].calls++;
+        }
+        uint32_t prev = t_cur_slot;
+        t_cur_slot = idx;
+        s->fn(c);
+        t_cur_slot = prev;
+        if (ws >= 0) g_thr_watch[ws].cur_fn = prev_fn;
+        return;
     }
     uint32_t prev = t_cur_slot;
     t_cur_slot = idx;
     s->fn(c);
     t_cur_slot = prev;
-    if (ws >= 0) g_thr_watch[ws].cur_fn = prev_fn;
 }
 
 /* ------------------------------------------------------------------ CPUID / XGETBV */
@@ -484,51 +491,97 @@ static void run_init_section(SeCpu *sc, uint64_t init_va, uint64_t init_sz, uint
     }
 }
 
-static int32_t se_dispatch_bridge(SeCpu *sc, uint64_t target)
+#define PLT_CACHE_BITS 12
+#define PLT_CACHE_SIZE (1u << PLT_CACHE_BITS)
+#define PLT_CACHE_MASK (PLT_CACHE_SIZE - 1u)
+static struct { uint64_t plt_va; uint64_t dst; } g_plt_cache[PLT_CACHE_SIZE];
+static pthread_mutex_t g_plt_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static inline uint64_t plt_cache_lookup(uint64_t target)
 {
-    /* 1. Check .init section call */
-    for (int i = 0; i < g_nmods; i++) {
-        if (g_mods[i].init_va && target == g_mods[i].init_va && g_mods[i].init_sz > 0) {
-            uint64_t ret_addr = 0;
-            memcpy(&ret_addr, (const void *)(uintptr_t)sc->r[R_RSP], 8);
-            run_init_section(sc, g_mods[i].init_va, g_mods[i].init_sz, g_mods[i].code_lo, g_mods[i].code_hi);
-            sc->r[R_RSP] += 8;
-            sc->rip = ret_addr;
-            return SE_OK;
+    uint32_t h = (uint32_t)((target * 0x9E3779B97F4A7C15ULL) >> (64 - PLT_CACHE_BITS)) & PLT_CACHE_MASK;
+    for (uint32_t probe = 0; probe < 8; probe++) {
+        uint32_t idx = (h + probe) & PLT_CACHE_MASK;
+        uint64_t k = __atomic_load_n(&g_plt_cache[idx].plt_va, __ATOMIC_ACQUIRE);
+        if (k == target) return g_plt_cache[idx].dst;
+        if (k == 0) return 0;
+    }
+    return 0;
+}
+
+static void plt_cache_insert(uint64_t target, uint64_t dst)
+{
+    pthread_mutex_lock(&g_plt_mu);
+    uint32_t h = (uint32_t)((target * 0x9E3779B97F4A7C15ULL) >> (64 - PLT_CACHE_BITS)) & PLT_CACHE_MASK;
+    for (uint32_t probe = 0; probe < 8; probe++) {
+        uint32_t idx = (h + probe) & PLT_CACHE_MASK;
+        uint64_t k = g_plt_cache[idx].plt_va;
+        if (k == target) break;
+        if (k == 0) {
+            g_plt_cache[idx].dst = dst;
+            __atomic_store_n(&g_plt_cache[idx].plt_va, target, __ATOMIC_RELEASE);
+            break;
         }
     }
+    pthread_mutex_unlock(&g_plt_mu);
+}
 
-    /* 2. Direct HLE sentinel slot */
+static int32_t se_dispatch_bridge(SeCpu *sc, uint64_t target)
+{
+    /* 1. Fast path: direct HLE sentinel slot (most common via GOT indirect calls/jumps) */
     uint32_t slot = 0;
-    if (OL_IS_HLE(target)) {
+    if (__builtin_expect(OL_IS_HLE(target), 1)) {
         slot = (uint32_t)((target - OL_HLE_BASE) / OL_HLE_STRIDE);
     } else {
-        /* 3. PLT stub inside ANY loaded module: follow `ff 25 disp32` (or endbr64 + ff 25) -> GOT entry */
-        for (int i = 0; i < g_nmods; i++) {
-            if (target >= g_mods[i].plt_lo && target < g_mods[i].plt_hi) {
-                const uint8_t *b = (const uint8_t *)(uintptr_t)target;
-                size_t skip = 0;
-                if (b[0] == 0xF3 && b[1] == 0x0F && b[2] == 0x1E && b[3] == 0xFA) skip = 4; /* endbr64 */
-                if (b[skip] == 0xFF && b[skip + 1] == 0x25) {
-                    int32_t disp = 0;
-                    memcpy(&disp, b + skip + 2, 4);
-                    uint64_t got_va = target + skip + 6ull + (uint64_t)(int64_t)disp;
-                    uint64_t dst = 0;
-                    memcpy(&dst, (const void *)(uintptr_t)got_va, 8);
-                    if (OL_IS_HLE(dst)) {
-                        slot = (uint32_t)((dst - OL_HLE_BASE) / OL_HLE_STRIDE);
-                        break;
-                    }
-                    if (va_in_any_code(dst)) {
-                        return w64_jit_call(sc, dst);
-                    }
+        /* 2. Fast lock-free O(1) PLT->destination cache */
+        uint64_t cached = plt_cache_lookup(target);
+        if (__builtin_expect(cached != 0, 1)) {
+            if (OL_IS_HLE(cached)) {
+                slot = (uint32_t)((cached - OL_HLE_BASE) / OL_HLE_STRIDE);
+            } else {
+                return w64_jit_call(sc, cached);
+            }
+        } else {
+            /* 3. Check .init section call */
+            for (int i = 0; i < g_nmods; i++) {
+                if (g_mods[i].init_va && target == g_mods[i].init_va && g_mods[i].init_sz > 0) {
+                    uint64_t ret_addr = 0;
+                    memcpy(&ret_addr, (const void *)(uintptr_t)sc->r[R_RSP], 8);
+                    run_init_section(sc, g_mods[i].init_va, g_mods[i].init_sz, g_mods[i].code_lo, g_mods[i].code_hi);
+                    sc->r[R_RSP] += 8;
+                    sc->rip = ret_addr;
+                    return SE_OK;
                 }
-                break;
+            }
+            /* 4. PLT stub inside ANY loaded module: follow `ff 25 disp32` (or endbr64 + ff 25) -> GOT entry */
+            for (int i = 0; i < g_nmods; i++) {
+                if (target >= g_mods[i].plt_lo && target < g_mods[i].plt_hi) {
+                    const uint8_t *b = (const uint8_t *)(uintptr_t)target;
+                    size_t skip = 0;
+                    if (b[0] == 0xF3 && b[1] == 0x0F && b[2] == 0x1E && b[3] == 0xFA) skip = 4; /* endbr64 */
+                    if (b[skip] == 0xFF && b[skip + 1] == 0x25) {
+                        int32_t disp = 0;
+                        memcpy(&disp, b + skip + 2, 4);
+                        uint64_t got_va = target + skip + 6ull + (uint64_t)(int64_t)disp;
+                        uint64_t dst = 0;
+                        memcpy(&dst, (const void *)(uintptr_t)got_va, 8);
+                        if (OL_IS_HLE(dst)) {
+                            plt_cache_insert(target, dst);
+                            slot = (uint32_t)((dst - OL_HLE_BASE) / OL_HLE_STRIDE);
+                            break;
+                        }
+                        if (va_in_any_code(dst)) {
+                            plt_cache_insert(target, dst);
+                            return w64_jit_call(sc, dst);
+                        }
+                    }
+                    break;
+                }
             }
         }
     }
 
-    if (!slot || slot >= g_nslots) {
+    if (__builtin_expect(!slot || slot >= g_nslots, 0)) {
         ol_fatal(sc, "dispatch to unknown target %#llx", (unsigned long long)target);
     }
 

@@ -14,8 +14,8 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::sync::Mutex;
 
-pub const CACHE_MAGIC: &[u8; 8] = b"FOMJIT1\0";
-pub const CACHE_VERSION: u32 = 1;
+pub const CACHE_MAGIC: &[u8; 8] = b"FOMJIT2\0";
+pub const CACHE_VERSION: u32 = 2;
 pub const RECORD_MAGIC: u32 = 0x5245_4331; // "REC1"
 
 pub const FLAG_EH: u32 = 4;
@@ -91,7 +91,20 @@ impl DiskCache {
         } else {
             "other"
         };
-        let path = dir.join(format!("fomjit-v{CACHE_VERSION}-{arch}-{pe_sha16}.bin"));
+        let cur_name = format!("fomjit-v{CACHE_VERSION}-{arch}-{pe_sha16}.bin");
+        let path = dir.join(&cur_name);
+
+        // Clean up stale older-version cache files so upgrades don't leave dead multi-MB caches on disk.
+        if let Ok(rd) = fs::read_dir(&dir) {
+            for ent in rd.flatten() {
+                let fname = ent.file_name();
+                if let Some(s) = fname.to_str() {
+                    if s.starts_with("fomjit-v") && s.ends_with(".bin") && s != cur_name {
+                        let _ = fs::remove_file(ent.path());
+                    }
+                }
+            }
+        }
 
         let mut loaded = 0usize;
         let mut valid_len = 0u64;

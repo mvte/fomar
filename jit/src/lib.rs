@@ -179,6 +179,11 @@ fn engine() -> &'static JitEngine {
 }
 
 #[inline(always)]
+pub(crate) fn nt_table_lookup_only(entry: u64) -> Option<(SeNtFn64, bool)> {
+    engine().nt_table.get_tagged(entry)
+}
+
+#[inline(always)]
 pub(crate) fn nt_fast_lookup_global(entry: u64) -> Option<(SeNtFn64, bool)> {
     engine().nt_fast_lookup(entry)
 }

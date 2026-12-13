@@ -7,7 +7,7 @@ use std::ptr;
 use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 use std::sync::Mutex;
 
-const CACHE_SLOTS: usize = 1 << 18; // 262,144 slots (~4 MiB)
+const CACHE_SLOTS: usize = 1 << 16; // 65,536 slots (1 MiB, mobile L2/L3-friendly)
 const CACHE_MASK: usize = CACHE_SLOTS - 1;
 const CHUNK_SIZE: usize = 4 * 1024 * 1024; // 4 MiB W^X slabs
 
@@ -38,7 +38,7 @@ impl CodeTable {
 
     #[inline(always)]
     fn hash(target: u64) -> usize {
-        ((target.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 46) as usize & CACHE_MASK
+        ((target.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 48) as usize & CACHE_MASK
     }
 
     #[inline(always)]

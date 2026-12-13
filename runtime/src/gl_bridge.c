@@ -241,12 +241,13 @@ static void imp_glTexSubImage2D(SeCpu *c)
     typedef void (*GetInt)(uint32_t, int *);
     static Upload upload;
     static GetInt get;
+    static unsigned char *s_rgba_buf = NULL;
+    static size_t s_rgba_cap = 0;
     if (!upload) upload = (Upload)SDL_GL_GetProcAddress("glTexSubImage2D");
     if (!get) get = (GetInt)SDL_GL_GetProcAddress("glGetIntegerv");
     int w = AI(4), h = AI(5);
     uint32_t fmt = AU(6), type = AU(7);
     const void *data = AP(8);
-    unsigned char *rgba = NULL;
     if (ol_gles_mode && fmt == 0x80e1 && type == 0x1401 && data && w > 0 && h > 0) {
         int pbo = 0, row = 0, skipRows = 0, skipPixels = 0, alignment = 4;
         get(0x88ef, &pbo); // GL_PIXEL_UNPACK_BUFFER_BINDING
@@ -256,23 +257,38 @@ static void imp_glTexSubImage2D(SeCpu *c)
         get(0x0cf5, &alignment);
         if (!pbo && (!row || row == w) && !skipRows && !skipPixels &&
                 (alignment <= 4 || !(w & 1))) {
-            size_t size = (size_t)w * h * 4;
-            rgba = malloc(size);
-            if (rgba) {
-                const unsigned char *src = data;
-                for (size_t i = 0; i < size; i += 4) {
-                    rgba[i] = src[i + 2];
-                    rgba[i + 1] = src[i + 1];
-                    rgba[i + 2] = src[i];
-                    rgba[i + 3] = src[i + 3];
+            size_t pixels = (size_t)w * (size_t)h;
+            size_t size = pixels * 4;
+            if (size > s_rgba_cap) {
+                unsigned char *nb = realloc(s_rgba_buf, size);
+                if (nb) {
+                    s_rgba_buf = nb;
+                    s_rgba_cap = size;
+                }
+            }
+            if (s_rgba_buf && size <= s_rgba_cap) {
+                const uint32_t *src32 = (const uint32_t *)data;
+                uint32_t *dst32 = (uint32_t *)s_rgba_buf;
+                if (((uintptr_t)data & 3u) == 0) {
+                    for (size_t i = 0; i < pixels; i++) {
+                        uint32_t p = src32[i];
+                        dst32[i] = (p & 0xFF00FF00u) | ((p & 0x00FF0000u) >> 16) | ((p & 0x000000FFu) << 16);
+                    }
+                } else {
+                    const unsigned char *src = (const unsigned char *)data;
+                    for (size_t i = 0; i < size; i += 4) {
+                        s_rgba_buf[i] = src[i + 2];
+                        s_rgba_buf[i + 1] = src[i + 1];
+                        s_rgba_buf[i + 2] = src[i];
+                        s_rgba_buf[i + 3] = src[i + 3];
+                    }
                 }
                 fmt = 0x1908; // GL_RGBA
-                data = rgba;
+                data = s_rgba_buf;
             }
         }
     }
     upload(AU(0), AI(1), AI(2), AI(3), w, h, fmt, type, data);
-    free(rgba);
     if (ol_glcheck) gl_check("glTexSubImage2D");
     RETV();
 }

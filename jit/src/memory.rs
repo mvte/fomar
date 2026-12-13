@@ -490,7 +490,7 @@ pub unsafe fn invoke_jit(c: *mut SeCpu, target: u64, func: SeNtFn64, has_eh: boo
 /// Dispatch one NT target directly (without touching the caller's stack frame).
 /// Guest PE code (0x140000000..0x200000000) goes straight to JIT; HLE sentinels (0xE5E30000..)
 /// and native DXVK COM vtables go through `c->dispatch(c, target)`.
-#[inline]
+#[inline(always)]
 unsafe fn nt_dispatch_one(c: *mut SeCpu, target: u64, _resume: u64, _rsp_after_push: u64) -> i32 {
     if crate::is_guest_code_global(target) {
         if let Some((func, has_eh)) = crate::nt_fast_lookup_global(target) {
@@ -538,11 +538,25 @@ pub unsafe extern "C" fn se_jit_call_nt_direct(c: *mut SeCpu, target: u64, resum
     cpu.r[4] = new_rsp;
     core::ptr::write_unaligned(new_rsp as *mut u64, resume);
     cpu.call_depth += 1;
-    let rc = if let Some((func, has_eh)) = crate::nt_fast_lookup_global(target) {
+    let rc = if let Some((func, has_eh)) = crate::nt_table_lookup_only(target) {
+        invoke_jit(c, target, func, has_eh)
+    } else if let Some((func, has_eh)) = crate::nt_fast_lookup_global(target) {
         invoke_jit(c, target, func, has_eh)
     } else {
         nt_dispatch_one(c, target, resume, new_rsp)
     };
+    if rc == SE_OK && cpu.rip == resume {
+        cpu.call_depth -= 1;
+        return SE_OK;
+    }
+    nt_finish_call(c, rc, resume)
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn nt_call_guest_miss(c: *mut SeCpu, target: u64, resume: u64, new_rsp: u64) -> i32 {
+    let rc = nt_dispatch_one(c, target, resume, new_rsp);
+    let cpu = &mut *c;
     if rc == SE_OK && cpu.rip == resume {
         cpu.call_depth -= 1;
         return SE_OK;
@@ -564,21 +578,35 @@ pub unsafe extern "C" fn se_jit_call_nt_guest(c: *mut SeCpu, target: u64, resume
     let new_rsp = cpu.r[4].wrapping_sub(8);
     cpu.r[4] = new_rsp;
     core::ptr::write_unaligned(new_rsp as *mut u64, resume);
-
     cpu.call_depth += 1;
-    let mut rc = nt_dispatch_one(c, target, resume, new_rsp);
-    while rc == SE_TAIL_PENDING && cpu.error == SE_OK {
-        let next = cpu.rip;
-        rc = nt_dispatch_one(c, next, resume, cpu.r[4]);
+
+    // Fast path 1: HLE sentinel range (0xE5E30000..+256 KiB) — skip CodeTable probe completely!
+    if target.wrapping_sub(0xE5E3_0000) < 0x40000 {
+        let rc = if let Some(disp) = cpu.dispatch {
+            disp(c, target)
+        } else {
+            cpu.rip = target;
+            cpu.error = SE_TARGET;
+            SE_TARGET
+        };
+        if rc == SE_OK && cpu.rip == resume {
+            cpu.call_depth -= 1;
+            return SE_OK;
+        }
+        return nt_finish_call(c, rc, resume);
     }
-    cpu.call_depth -= 1;
-    if rc != SE_OK {
-        return rc;
+
+    // Fast path 2: Compiled guest code hit in CodeTable — no is_guest_code_global() scan needed!
+    if let Some((func, has_eh)) = crate::nt_table_lookup_only(target) {
+        let rc = invoke_jit(c, target, func, has_eh);
+        if rc == SE_OK && cpu.rip == resume {
+            cpu.call_depth -= 1;
+            return SE_OK;
+        }
+        return nt_finish_call(c, rc, resume);
     }
-    if cpu.rip != resume {
-        return SE_TAIL_PENDING;
-    }
-    SE_OK
+
+    nt_call_guest_miss(c, target, resume, new_rsp)
 }
 
 /// Fast parallel NT TAIL JMP helper (`identity_mem == true`).

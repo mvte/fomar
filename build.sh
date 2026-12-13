@@ -9,7 +9,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 HOST_ROOT="${FOM_HOST_ROOT:-$ROOT}"
-VERSION="${FOM_VERSION:-0.1.7}"
+VERSION="${FOM_VERSION:-0.1.8}"
 IMAGE="${FOM_BUILD_IMAGE:-fc2-build:1}"
 
 MODE="lazy"
