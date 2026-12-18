@@ -795,6 +795,9 @@ static void imp_syscall(SeCpu *c)
         RET((int64_t)syscall(SYS_gettid));
     case 202: /* x86-64 SYS_futex (args: uaddr, op, val, timeout/val2, uaddr2, val3) */
         RET((int64_t)syscall(SYS_futex, AP(1), AI(2), AI(3), AP(4), AP(5), AI(6)));
+    case 217: /* x86-64 SYS_getdents64 */
+        /* Linux arm64 and x86-64 share the linux_dirent64 wire layout. */
+        RET((int64_t)syscall(SYS_getdents64, AI(1), AP(2), AU(3)));
     case 318: /* x86-64 SYS_getrandom */
         RET((int64_t)do_getrandom(AP(1), (size_t)A(2)));
     case 332: /* x86-64 SYS_statx */
