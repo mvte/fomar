@@ -340,7 +340,14 @@ final class GameImporter {
                 if (!n.startsWith(detectedPrefix)) continue;
                 n = n.substring(detectedPrefix.length());
             }
-            if (n.contains("/") || !WANTED_FILES.contains(n)) continue;
+            // 1.0.9 ships separate audio banks. Only allow these exact relative paths.
+            if (!WANTED_FILES.contains(n) &&
+                    !n.equals("asset_packs.toml") &&
+                    !n.equals("audio/Master.bank") &&
+                    !n.equals("audio/Master.meta.toml") &&
+                    !n.equals("audio/Master.strings.bank") &&
+                    !n.equals("audio/Streamed.bank") &&
+                    !n.equals("audio/Streamed.meta.toml")) continue;
             ZEntry ze = rawEntries.get(i);
             ze.baseName = n;
             out.add(ze);
